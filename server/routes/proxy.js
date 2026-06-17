@@ -11,7 +11,7 @@
 const { Router } = require('express');
 const cache = require('../cache');
 
-const API_BASE_URL = 'https://music-api.gdstudio.xyz/api.php';
+const API_BASE_URL = process.env.API_BASE_URL || 'https://music-api.gdstudio.xyz/api.php';
 const KUWO_HOST_PATTERN = /(^|\.)kuwo\.cn$/i;
 
 const SAFE_RESPONSE_HEADERS = [
@@ -24,9 +24,10 @@ function isAllowedKuwoHost(hostname) {
 }
 
 function buildCacheKey(url) {
-  // 过滤随机防缓存签名 s 参数，与 Cloudflare 版本逻辑一致
+  // 过滤随机防缓存签名 s 以及 nocache 参数，以便重试成功后能更新同一个缓存项
   const u = new URL(url);
   u.searchParams.delete('s');
+  u.searchParams.delete('nocache');
   return u.toString();
 }
 
@@ -75,25 +76,28 @@ async function proxyKuwoAudio(targetUrl, req, res) {
 /** 代理 music API 请求，带本地缓存 */
 async function proxyApiRequest(reqUrl, req, res) {
   const cacheKey = buildCacheKey(reqUrl);
+  const parsedReq = new URL(reqUrl);
+  const bypassCache = parsedReq.searchParams.get('nocache') === 'true';
 
   // ── Cache HIT ──────────────────────────────────────────────────────────────
-  const cached = cache.get(cacheKey);
-  if (cached) {
-    console.log(`[Cache HIT] ${reqUrl}`);
-    res.setHeader('Content-Type', cached.contentType || 'application/json');
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('X-Cache-Status', 'HIT');
-    res.setHeader('Access-Control-Expose-Headers', 'X-Cache-Status');
-    return res.send(cached.body);
+  if (!bypassCache) {
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      console.log(`[Cache HIT] ${reqUrl}`);
+      res.setHeader('Content-Type', cached.contentType || 'application/json');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('X-Cache-Status', 'HIT');
+      res.setHeader('Access-Control-Expose-Headers', 'X-Cache-Status');
+      return res.send(cached.body);
+    }
   }
 
   // ── Cache MISS：请求上游 ────────────────────────────────────────────────────
   console.log(`[Cache MISS] Fetching from upstream: ${reqUrl}`);
 
   const apiUrl = new URL(API_BASE_URL);
-  const parsedReq = new URL(reqUrl);
   parsedReq.searchParams.forEach((value, key) => {
-    if (key === 'target' || key === 'callback' || key === 's') return;
+    if (key === 'target' || key === 'callback' || key === 's' || key === 'nocache') return;
     apiUrl.searchParams.set(key, value);
   });
 
@@ -122,7 +126,7 @@ async function proxyApiRequest(reqUrl, req, res) {
   const isEmptyResult = responseText.trim() === '[]';
   const isError = responseText.includes('"error"') || responseText.includes('"status":0');
 
-  let shouldCache = upstream.status === 200 && !isError;
+  let shouldCache = upstream.status === 200 && !isError && !bypassCache;
   if (isSearch && isEmptyResult) shouldCache = false;
 
   if (shouldCache) {
